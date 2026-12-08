@@ -1,31 +1,27 @@
 # The flagship Action: expose a GitHub runner as a theia node over the overlay, with no SSH keys to manage.
 # `uses: theia-hq/swoosh-action@v2` in any workflow, with the invite secret, and `swoosh ssh me/<label>`
 # reaches the runner. The shell is a keyless SSH server (the sshh crate): it has no ssh keys of its own.
-# What authorizes a session is MEMBERSHIP: the runner adopts your signet, so its family gate admits your
-# devices, and you dial with a badge your key self-signs. That capability IS the authentication. WITHOUT an
-# invite the runner is SELF-ROOTED instead: it mints its own key and trusts only that key, so no device
-# reaches it by membership; a later step mints and publishes a capability link rooted on the runner itself.
+# What authorizes a session is being one of your devices: the runner joins your root, so its gate admits
+# your devices, and you dial with your own device key. That is the authentication. WITHOUT an invite the
+# runner is SELF-ROOTED instead: it mints its own key and trusts only that key, so none of your devices
+# reach it; a later step makes and publishes a link the runner itself made.
 name: swoosh-ssh
-description: Expose this runner as a theia node (keyless shell + ping/speed by default, more on request) over the overlay, reachable by membership across GitHub's NAT, or self-rooted with a capability link when no invite is set.
+description: Expose this runner as a theia node (keyless shell + ping/speed by default, more on request) over the overlay, reachable by your devices across GitHub's NAT, or self-rooted and reached by a link when no invite is set.
 
 inputs:
   invite:
     description: >
-      A one-time invite for this runner (`swoosh invite add <label>` on your machine), passed as a GitHub
-      secret. The derived form carries the device seed: the runner adopts it to become that identity AND to
-      trust your signet, so the gate admits your devices by membership, with no per-key allowlist. A bound
-      invite (`swoosh invite add <label> --for <key>`) carries no seed and keeps the runner's identity.
+      An invite from `swoosh invite <name> --new-key`; the runner becomes `me/<name>`.
       OMIT for a self-rooted node: the runner mints its own key, trusts only that key, and is reached by a
-      capability link a later step mints and publishes.
+      link a later step makes and publishes.
     required: false
     default: ""
   services:
     description: >
       the services to expose, space-separated `name=target` (see `swoosh serve`). Defaults to a full node:
       a keyless shell plus `ping=ping:`/`speed=speed:` diagnostics (`ssh=sshd: ping=ping: speed=speed:`).
-      Add `fetch=fetch:` for HTTP egress you can `swoosh
-      fetch --via` through, `web=tcp:127.0.0.1:8080` to forward a local port, `sock=unix:/path` for a unix
-      socket, all behind the same family gate.
+      Add `proxy:<url>` for requests to one site, from this machine, `web=tcp:127.0.0.1:8080` to forward a
+      local port, `sock=unix:/path` for a unix socket, all behind the same gate.
     required: false
     default: "ssh=sshd: ping=ping: speed=speed:"
   public:
@@ -33,9 +29,9 @@ inputs:
       open named services to anyone, unauthenticated (a comma-list, exactly as `swoosh serve --public`
       takes it; e.g. `ping,speed`). Empty by default: every service stays behind your gate. The list is
       passed through as one argument: the node proves every name before it announces anything, and
-      refuses what has no safe public form (a keyless shell, a raw stream, an unscoped `fetch:`, a name
-      it does not serve). A runner sits inside a network, and public means anyone on the internet can
-      reach that service with no credential, including a port forward, so name only what you meant.
+      refuses what has no safe public form (a keyless shell, a raw stream, a name it does not serve).
+      A runner sits inside a network, and public means anyone on the internet can reach that service with
+      no credential, including a port forward, so name only what you meant.
     required: false
     default: ""
   expires:
@@ -45,7 +41,7 @@ inputs:
       the deadline, or on a remote `swoosh stop`, the node ends gracefully and the step passes; a real
       serve failure fails the step with the redacted stderr. OMIT to return as soon as the node is up: the
       node keeps serving until the job ends and the workflow advances. Refused without an invite: a
-      self-rooted node is reached by a capability link that later steps must mint and publish, and a step
+      self-rooted node is reached by a link that later steps must make and publish, and a step
       held open blocks them.
     required: false
     default: ""
@@ -74,9 +70,9 @@ inputs:
 outputs:
   node-id:
     description: >
-      The node's public key (`bf01...`), the address peers dial. In adopt mode the adopted device's key;
+      The node's public key (`ed01...`), the address peers dial. In join mode the joined device's key;
       with no invite, the key the runner just minted. Public, not a secret: reaching a gated service still
-      needs a badge or a capability link. A service named in `public` is the exception: this key is all
+      needs you to be one of its root's devices or to hold a link. A service named in `public` is the exception: this key is all
       anyone needs to reach it.
     value: ${{ steps.node.outputs['node-id'] }}
   services:
@@ -95,7 +91,7 @@ runs:
         SWOOSH_REF: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        # The runner needs only swoosh now: it `adopt`s an invite or self-roots AND serves the services
+        # The runner needs only swoosh now: it `join`s with an invite or self-roots AND serves the services
         # (`swoosh serve`), one binary, no `tightbeam` on PATH. Verify BOTH a checksum and the keyless
         # build-provenance attestation before the binary ever runs: `gh attestation verify` proves it was
         # built by theia-hq's release workflow (sigstore/OIDC), so a swapped release binary is refused.
@@ -127,7 +123,7 @@ runs:
         gh attestation verify "$RUNNER_TEMP/swoosh" --repo theia-hq/swoosh
         sudo install -m 0755 "$RUNNER_TEMP/swoosh" /usr/local/bin/swoosh
 
-    - name: adopt or self-root, serve the services, hold for expires (gated)
+    - name: join or self-root, serve the services, hold for expires (gated)
       id: node
       shell: bash
       env:
@@ -144,6 +140,26 @@ runs:
         RESOLVER: ${{ inputs.resolver }}
       run: |
         set -euo pipefail
+        # Take the invite off the environment before ANY child starts, so no process this step runs (`rm`,
+        # `head`, `od`, `tr`, `swoosh join`, and above all the long-lived `swoosh serve`) inherits it. It is
+        # held in a shell variable that is never exported: the `unset` first drops an export attribute an
+        # inherited `invite` would otherwise lend it. The step shell's own initial environment still holds
+        # it; `unset` cannot clear that, so the claim is that no CHILD gets it, nothing more.
+        unset invite
+        invite=${SWOOSH_INVITE:-}
+        unset SWOOSH_INVITE
+        # Only this action's inputs decide where the node publishes and which relay carries it. swoosh
+        # reads these from the environment as defaults for its own flags (`SWOOSH_RELAY`,
+        # `SWOOSH_RESOLVER`, `SWOOSH_LOCAL`, `SWOOSH_PEER` in its transport arguments, `SWOOSH_QUIET` in
+        # `serve`), so one set earlier in the job (a workflow `env:`, or $GITHUB_ENV from a prior step)
+        # would silently send the node's record to a resolver the caller never named. `--quiet` is passed
+        # explicitly below; `SWOOSH_HOME` is set by this step.
+        unset SWOOSH_RELAY SWOOSH_RESOLVER SWOOSH_LOCAL SWOOSH_PEER SWOOSH_QUIET
+        # The binary the install step verified, by its absolute path. Resolved through PATH, a `swoosh` an
+        # earlier step put ahead of it (an appended $GITHUB_PATH, or an old copy in `~/.local/bin` on a
+        # persistent runner) would be the one `join` pipes the invite into, and the checksum and attestation
+        # would protect a file that never runs.
+        SWOOSH=/usr/local/bin/swoosh
         # expose.err is per-INVOCATION, not per-job: RUNNER_TEMP persists on a self-hosted runner, and the
         # file holds serve's diagnostics until they are read. Remove it on EVERY exit path (clean, failure,
         # or the step ending over a backgrounded serve), so no arrival record survives the step. A
@@ -170,83 +186,132 @@ runs:
           write_kv "$GITHUB_OUTPUT" node-id "$NODE_ID"
           write_kv "$GITHUB_OUTPUT" services "$THEIA_SERVICES"
         }
-        # Parse the inputs BEFORE anything runs, so a refused run never adopts an invite, sets up a home, or
-        # touches the job's environment. These are the only two rules this step makes (`version` is the
-        # third and last, in the install step above): everything about a service, a target, or a public
-        # name is swoosh's own, proven at `serve` before anything is announced, with a better message than
-        # this shell could write. Both survive because the value
-        # LEAVES this step in a way swoosh never sees. `services` is split by `read`, which stops at the
-        # first newline, so a multi-line list would serve line one and silently drop the rest. `expires` is
-        # echoed back verbatim by serve's own parse error, and the failure path re-emits that stderr to the
-        # public log, where a line break would forge workflow commands; the shape here is exactly what
-        # serve's parser accepts (digits, then one of s/m/h/d), so this refuses only what serve would refuse
-        # anyway, sooner and without the echo.
+        # Parse the inputs BEFORE anything runs, so a refused run never joins with an invite, sets up a home, or
+        # touches the job's environment. These are the only rules this step makes (`version` is the last,
+        # in the install step above): everything about a service, a target, or a public name is swoosh's
+        # own, proven at `serve` before anything is announced, with a better message than this shell could
+        # write. They survive because the value LEAVES this step in a way swoosh never sees. `services` is
+        # split by `read`, which stops at the first newline, so a multi-line list would serve line one and
+        # silently drop the rest. `public`, `relay` and `resolver` are printed by this step (the notices and
+        # the warning below), and the log is line-oriented: a line break in one would start a line of its
+        # own, which the runner honours as a workflow command (`::add-mask::`, `::stop-commands::`, a forged
+        # `::error::`). `expires` is echoed back verbatim by serve's own parse error, and the failure path
+        # re-emits that stderr to the public log; the shape here is exactly what serve's parser accepts
+        # (digits, then one of s/m/h/d), so this refuses only what serve would refuse anyway, sooner and
+        # without the echo.
         #
         # A trailing line break is the YAML, not the operator: a folded block (`>`) collapses to one line
         # and keeps a final newline, so `>` and `>-` differ by one chomping character and would otherwise
-        # differ by accepted-or-refused. Drop it, then refuse an INTERIOR newline, which is the literal
-        # block (`|`) and the one shape that truly truncates. The trimmed value is the one that is served
-        # and written out, so the check and the use read the same string.
+        # differ by accepted-or-refused. Drop it, then refuse an INTERIOR one, which is the literal block
+        # (`|`) and the one shape that truly truncates. A lone CR counts as a line break: the log reader
+        # starts a new line at it too. The trimmed value is the one that is served, printed and written
+        # out, so the check and the use read the same string. No refusal reprints the value.
         THEIA_SERVICES="${THEIA_SERVICES%$'\n'}"
         THEIA_SERVICES="${THEIA_SERVICES%$'\r'}"
         case "$THEIA_SERVICES" in
-          *$'\n'*)
+          *$'\r'*|*$'\n'*)
             echo "::error::services: the list must be one line; a multi-line block (yaml '|') is refused because only its first line would be served."
             exit 1
             ;;
         esac
+        THEIA_PUBLIC="${THEIA_PUBLIC%$'\n'}"
+        THEIA_PUBLIC="${THEIA_PUBLIC%$'\r'}"
+        RELAY="${RELAY%$'\n'}"
+        RELAY="${RELAY%$'\r'}"
+        RESOLVER="${RESOLVER%$'\n'}"
+        RESOLVER="${RESOLVER%$'\r'}"
+        one_line() {
+          case "$2" in
+            *$'\r'*|*$'\n'*)
+              echo "::error::$1: a line break is not allowed."
+              exit 1
+              ;;
+          esac
+        }
+        one_line public "$THEIA_PUBLIC"
+        one_line relay "$RELAY"
+        one_line resolver "$RESOLVER"
         if [ -n "$EXPIRES" ] && [[ ! "$EXPIRES" =~ ^[0-9]+[smhd]$ ]]; then
           echo "::error::expires: '$(printf '%s' "$EXPIRES" | tr -d '\r\n')' is not a duration: use a whole number and one of s, m, h, d (e.g. 30m)."
           exit 1
         fi
-        # Two modes, chosen by the invite. SET: adopt it over stdin, so a derived invite's seed never
-        # enters argv (`ps` sees only `adopt -` and the flag) and never touches disk; the runner delivers
-        # inputs as env (unavoidable), and `adopt` is the one child that holds it, only long enough to
-        # consume it. Unset it the moment adopt returns, before any other process spawns (notably `swoosh
-        # serve`), so children never inherit it. EMPTY: self-rooted, no adopt: the node mints its own key
-        # and gates on it.
+        # Two modes, chosen by the invite. EMPTY: self-rooted, no join: the node makes its own key and gates
+        # on it. Its one refusal is checked before the home is set up, so a refused run does not touch the
+        # job's environment.
         SELF_ROOTED=false
-        if [ -n "$SWOOSH_INVITE" ]; then
-          # --force: the operator re-provisions a persistent runner per job by minting a fresh invite, so
-          # the carried badge differs from the one the last job stored in the default home, and adopt's
-          # guard would refuse the replacement. That guard exists to stop a SILENT swap of the live
-          # credential (a replayed old or revoked token), not the operator's deliberate re-provisioning;
-          # --force is that acknowledgement. A rerun of the same invite is byte-identical and needs no
-          # flag; --force also waives the differing-signet refusal, for the same operator-chosen reason.
-          printf '%s' "$SWOOSH_INVITE" | swoosh adopt - --force
-          unset SWOOSH_INVITE
-        else
+        if [ -z "$invite" ]; then
           SELF_ROOTED=true
-          echo "::warning::no invite: self-rooted mode; this node trusts only its own root, so your devices will not reach it. Set the invite secret to adopt."
+          echo "::warning::no invite: self-rooted mode; this node trusts only its own root, so your devices will not reach it. Set the invite secret to join."
           if [ -n "$EXPIRES" ]; then
-            # A self-rooted node's only reach is a capability link minted and published by a LATER step.
+            # A self-rooted node's only reach is a link made and published by a LATER step.
             # `expires` keeps THIS step alive until the node is gone, so those steps never run; teach the
-            # working shape instead of holding a node nobody can reach. Checked before the home is set up so
-            # a refused run does not touch the job's environment.
-            echo "::error::expires cannot be combined with an empty invite: a self-rooted node is reached by a capability link that later steps must mint and publish, and expires holds this step until the node is gone. Run without expires, mint and publish in later steps, then keep the job alive with a final step."
+            # working shape instead of holding a node nobody can reach.
+            echo "::error::expires cannot be combined with an empty invite: a self-rooted node is reached by a link that later steps must make and publish, and expires holds this step until the node is gone. Run without expires, make and publish in later steps, then keep the job alive with a final step."
             exit 1
           fi
-          # A fresh per-job home. `serve` persists its identity in the node home, and on a self-hosted
-          # runner the default home may still hold an earlier job's (or an adopted) identity, which serve
-          # would then gate on instead of itself. `SWOOSH_HOME` moves the whole node (key, signet,
-          # contacts) to a new dir under RUNNER_TEMP; exporting it through $GITHUB_ENV lets a later step's
-          # `swoosh grant issue` mint from the SAME root. The rm -rf is what makes it FRESH even when
-          # RUNNER_TEMP itself persists.
-          SWOOSH_HOME="$RUNNER_TEMP/swoosh-home"
-          rm -rf -- "$SWOOSH_HOME"
-          export SWOOSH_HOME
-          write_kv "$GITHUB_ENV" SWOOSH_HOME "$SWOOSH_HOME"
         fi
-        # `swoosh identity` prints the NodeId first (minting the key when the home has none), the full
-        # public key a peer dials; in adopt mode it prints the adopted device's key. Captured before
-        # `serve` binds, so both outputs are settled while the identity is.
-        identity_out=$(swoosh identity)
-        NODE_ID=$(printf '%s\n' "$identity_out" | sed -n '1p')
+        # The two reach inputs, passed only when set: an empty one means n0's, which is swoosh's own default
+        # and takes no flag. `join` gets them too: its closing exchange with the inviter would otherwise go
+        # through n0's discovery and relays, telling n0 this runner is dialing your key, on a fleet the
+        # caller pointed at its own servers.
+        REACH=()
+        if [ -n "$RELAY" ]; then
+          REACH+=(--relay "$RELAY")
+        fi
+        if [ -n "$RESOLVER" ]; then
+          REACH+=(--resolver "$RESOLVER")
+        fi
+        # A home of its own for THIS run, in BOTH modes. On a self-hosted runner the default home may still
+        # hold an earlier job's key: `join` refuses an invite that carries its own key into a home that
+        # already has one, and a self-rooted `serve` would gate on the old key instead of a new one. A
+        # re-provisioned runner gets a new invite per job, so an empty home is the whole fix. `mktemp -d`
+        # makes a new, owner-only dir under RUNNER_TEMP with an unguessable name, so a second run of this
+        # action in the same job gets its own home and never deletes the first node's (which would leave
+        # that node's `serve` reading the second run's root). `SWOOSH_HOME` moves the whole node (key, root,
+        # contacts) there.
+        SWOOSH_HOME=$(mktemp -d "$RUNNER_TEMP/swoosh-home.XXXXXXXX")
+        export SWOOSH_HOME
+        if [ "$SELF_ROOTED" = false ]; then
+          # Mask the invite first, and print nothing between the mask and `join`. GitHub masks a
+          # `secrets.*` value on its own, but a caller may build the input from something that is not a
+          # secret, and an invite that carries a key makes its holder this device. A mask is a workflow
+          # command, one log line, so it covers one line: each line of the value is masked on its own, CR
+          # and LF both splitting (the log reader breaks a line at either), and a blank line is skipped (a
+          # mask of nothing is meaningless). Split with parameter expansion only: builtins, no child that
+          # could be handed the value, no here-string that bash may write to a temp file.
+          rest=${invite//$'\r'/$'\n'}
+          while [ -n "$rest" ]; do
+            line=${rest%%$'\n'*}
+            if [ "$line" = "$rest" ]; then
+              rest=
+            else
+              rest=${rest#*$'\n'}
+            fi
+            if [ -n "${line//[[:space:]]/}" ]; then
+              echo "::add-mask::$line"
+            fi
+          done
+          line=
+          # Join over stdin, so an invite's key never enters argv (`ps` sees only `join` and the reach
+          # flags; `join` refuses an argv invite that carries a key) and never touches disk; `join` reads
+          # stdin when it is given no invite and stdin is not a terminal. `printf` is a builtin: no
+          # process, no argv, and no child of this step has the invite in its environment.
+          printf '%s' "$invite" | "$SWOOSH" join "${REACH[@]+"${REACH[@]}"}"
+        fi
+        invite=
+        # `swoosh key` prints the key alone on stdout (making it first when the home has none), the full
+        # public key a peer dials; in join mode it is the key the invite carried. Its made lines go to
+        # stderr. Captured before `serve` binds, so both outputs are settled while the key is.
+        NODE_ID=$("$SWOOSH" key)
+        # Exported for the rest of the job only once the node has a key, so a later step's `swoosh share`
+        # signs with the SAME key, and a run whose `join` failed leaves no empty home behind for a later
+        # step to make a stray key in.
+        write_kv "$GITHUB_ENV" SWOOSH_HOME "$SWOOSH_HOME"
         read -ra SERVICES <<< "$THEIA_SERVICES"
-        # Serve the requested services behind the node's gate (the adopted signet, or the node's own key
+        # Serve the requested services behind the node's gate (the joined root, or the node's own key
         # in self-rooted mode): no per-key allowlist. --quiet: the readiness banner (node id, services,
         # gate) is NEVER printed, so it cannot leak into the (public) log; serve stderr is held in a file
-        # so a failure echoes with every `bf01...` redacted.
+        # so a failure echoes with every `ed01...` redacted.
         # Flags first, then `--`, then the services as positionals: everything after `--` is a service
         # entry, so a services token that begins with a dash cannot reach serve as a FLAG. Without the
         # separator, a `services` value ending `--public-unsafe raw` would hand a raw byte source to
@@ -257,15 +322,13 @@ runs:
           # the list the operator wrote is the list the node rules on, with nothing tokenized twice.
           SERVE_ARGS+=(--public "$THEIA_PUBLIC")
         fi
-        # The two reach inputs, passed only when set: an empty one means n0's, which is serve's own
-        # default and takes no flag. Each names itself in the log, so a reader is never left guessing
+        # The reach flags `join` got. Each names itself in the log, so a reader is never left guessing
         # whether this node reached through n0's servers or the operator's own.
+        SERVE_ARGS+=("${REACH[@]+"${REACH[@]}"}")
         if [ -n "$RELAY" ]; then
-          SERVE_ARGS+=(--relay "$RELAY")
           echo "::notice::relay: $RELAY (the relay peers reach this runner through)"
         fi
         if [ -n "$RESOLVER" ]; then
-          SERVE_ARGS+=(--resolver "$RESOLVER")
           echo "::notice::resolver: $RESOLVER (address records published here; your machines must resolve through the same one)"
         fi
         if [ -n "$EXPIRES" ]; then
@@ -276,16 +339,16 @@ runs:
           # clean exit the node did come up (only a bound node can be stopped), so settle both outputs
           # before the step ends and never emit them for a node that never served.
           code=0
-          swoosh serve "${SERVE_ARGS[@]}" --expires "$EXPIRES" -- "${SERVICES[@]+"${SERVICES[@]}"}" 2> "$RUNNER_TEMP/expose.err" || code=$?
+          "$SWOOSH" serve "${SERVE_ARGS[@]}" --expires "$EXPIRES" -- "${SERVICES[@]+"${SERVICES[@]}"}" 2> "$RUNNER_TEMP/expose.err" || code=$?
           if [ "$code" -ne 0 ]; then
             echo "::error::swoosh serve exited $code." >&2
-            sed -E 's/bf01[a-z2-7]+/bf01<redacted>/g' "$RUNNER_TEMP/expose.err" >&2 || true
+            sed -E 's/ed01[a-z2-7]+/ed01<redacted>/g' "$RUNNER_TEMP/expose.err" >&2 || true
             exit "$code"
           fi
           emit_outputs
           exit 0
         fi
-        swoosh serve "${SERVE_ARGS[@]}" -- "${SERVICES[@]+"${SERVICES[@]}"}" 2> "$RUNNER_TEMP/expose.err" &
+        "$SWOOSH" serve "${SERVE_ARGS[@]}" -- "${SERVICES[@]+"${SERVICES[@]}"}" 2> "$RUNNER_TEMP/expose.err" &
         pid=$!
         # Fail fast: give serve a moment, then verify it is alive, so a dead node (bad invite, gate, port)
         # surfaces HERE with the key redacted, not silently later. Without expires the step ends after the
@@ -299,33 +362,33 @@ runs:
           wait "$pid" 2>/dev/null || code=$?
           if [ "$code" -ne 0 ]; then
             echo "::error::swoosh serve exited immediately." >&2
-            sed -E 's/bf01[a-z2-7]+/bf01<redacted>/g' "$RUNNER_TEMP/expose.err" >&2 || true
+            sed -E 's/ed01[a-z2-7]+/ed01<redacted>/g' "$RUNNER_TEMP/expose.err" >&2 || true
             exit "$code"
           fi
           echo "released early."
           exit 0
         fi
         # The node is up: settle both action outputs (the full public key and the requested service list)
-        # for a later step to compose instructions or a PR comment. Outputs are public: no capability link
+        # for a later step to compose instructions or a PR comment. Outputs are public: no link
         # is minted or emitted here, ever.
         emit_outputs
         if [ "$SELF_ROOTED" = true ]; then
           # No members to name: point at the later mint-and-publish step and this step's node-id output,
-          # never at a `me/<label>` dialogue that needs a signet to exist.
-          echo "node reachable over the overlay by key. no members: mint and publish a capability link from a later step (swoosh grant issue <service>); this step's node-id output carries the key."
+          # never at a `me/<label>` dialogue that needs a root to exist.
+          echo "node reachable over the overlay by key. no devices to dial: make and publish a link from a later step (swoosh share <service> <key>); this step's node-id output carries the key."
         else
-          echo "node reachable over the overlay by key. from your laptop: swoosh ssh me/<label> (or ping/speed/fetch)."
+          echo "node reachable over the overlay by key. from your laptop: swoosh ssh me/<label> (or ping/speed)."
         fi
         if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
-          # A persistent runner that leaves a node behind: on an adopted node `expires` bounds it. A
+          # A persistent runner that leaves a node behind: on a joined node `expires` bounds it. A
           # self-rooted node refuses expires, so its warning names the invite route instead.
           if [ "$SELF_ROOTED" = true ]; then
-            echo "::warning::no expires deadline is set, and self-rooted mode refuses expires: this node serves until the job ends. Set the invite secret to adopt if you need expires to bound a node."
+            echo "::warning::no expires deadline is set, and self-rooted mode refuses expires: this node serves until the job ends. Set the invite secret to join if you need expires to bound a node."
           else
             echo "::warning::no expires deadline is set: this node serves until the job ends; set expires (e.g. expires: 30m) to bound it."
           fi
           if [ -n "$THEIA_PUBLIC" ]; then
-            # A public service has no link to expire and no badge to revoke, so the deadline IS the bound.
+            # A public service has no link to expire and no device to revoke, so the deadline IS the bound.
             # Without one, on a runner that persists between jobs, the open endpoint lives as long as the
             # node does; name that consequence where the node can outlive the job window.
             echo "::warning::public services ($THEIA_PUBLIC) are open to anyone who knows this node's key, and no expires deadline bounds them: they stay open until the job ends."
