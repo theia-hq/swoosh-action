@@ -119,7 +119,9 @@ runs:
         fi
         curl -fsSL "$base/$asset" -o "$RUNNER_TEMP/swoosh"
         curl -fsSL "$base/$asset.sha256" -o "$RUNNER_TEMP/swoosh.sha256"
-        echo "$(cat "$RUNNER_TEMP/swoosh.sha256")  $RUNNER_TEMP/swoosh" | shasum -a 256 -c -
+        # The published file is `<hash>  <asset name>`. Take the hash alone: the binary is saved under
+        # another name here, so the line as published names a file that does not exist.
+        echo "$(cut -d' ' -f1 "$RUNNER_TEMP/swoosh.sha256")  $RUNNER_TEMP/swoosh" | shasum -a 256 -c -
         gh attestation verify "$RUNNER_TEMP/swoosh" --repo theia-hq/swoosh
         sudo install -m 0755 "$RUNNER_TEMP/swoosh" /usr/local/bin/swoosh
 
